@@ -64,7 +64,7 @@ class DownsamplingBlock(nn.Module):
 
         return next_layer, skip_connection
 
-    @torch.compiler.disable
+    # @torch.compiler.disable
     def _eager_maxpool(self, x):
         """Executes MaxPool2d outside of torch.compile to prevent a torchinductor bug
         where the fused Triton kernel for max_pool2d_with_indices backward generates
@@ -130,9 +130,11 @@ class UpsamplingBlock(nn.Module):
         
         if contractive_input is not None:
             # Concatenate the upsampled features with the skip connection from the corresponding DownsamplingBlock
-            merge = torch.cat([up, contractive_input], dim=1).contiguous()
+            # merge = torch.cat([up, contractive_input], dim=1).contiguous()
+            merge = torch.cat([up, contractive_input], dim=1)
         else:
-            merge = up.contiguous()
+            # merge = up.contiguous()
+            merge = up
             
         # Convolutions + ReLU
         if self.use_checkpointing and self.training:
@@ -268,7 +270,7 @@ class U_Net(nn.Module):
             for param in self.bottleneck.parameters():
                 param.requires_grad = False
 
-    @torch.compiler.disable
+    # @torch.compiler.disable
     def _eager_maxpool(self, x):
         """Executes MaxPool2d outside of torch.compile to prevent a torchinductor bug."""
         return self.encoder['maxpool'](x)

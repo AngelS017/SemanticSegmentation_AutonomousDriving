@@ -218,19 +218,55 @@ def create_transforms(mean: list[float] | torch.Tensor, std: list[float] | torch
     ])
     """
 
-    blur_or_noise = A.Compose([
-        A.OneOf([
-            A.GaussianBlur(blur_limit=(9, 9), sigma_limit=(0.1, 5.0), p=0.4),
-            A.Sharpen(alpha=(0.2, 0.5), lightness=(0.5, 1.0), p=0.4),
-        ], p=1.0)
-    ])  
+    # 1. Blur or Sharpen (applied to 30% of images with moderate sigma to preserve fine borders)
+    blur_or_noise = A.OneOf([
+        A.GaussianBlur(blur_limit=(3, 7), sigma_limit=(0.1, 2.0), p=1.0),
+        A.Sharpen(alpha=(0.2, 0.5), lightness=(0.5, 1.0), p=1.0),
+    ], p=0.3)
+
+    # 2. Environmental robustness (shadows, local contrast via CLAHE, light fog or rain)
+    environmental_effects = A.OneOf([
+        A.CLAHE(clip_limit=4.0, tile_grid_size=(8, 8), p=1.0),
+        A.RandomShadow(
+            shadow_roi=(0, 0.5, 1, 1),
+            num_shadows_limit=(1, 2),
+            shadow_dimension=5,
+            shadow_intensity_range=(0.4, 0.6),
+            p=1.0
+        ),
+        A.RandomFog(alpha_coef=0.08, fog_coef_range=(0.1, 0.4), p=1.0),
+        A.RandomRain(
+            slant_range=(-10, 10),
+            drop_length=15,
+            drop_width=1,
+            blur_value=3,
+            brightness_coefficient=0.85,
+            p=1.0
+        ),
+    ], p=0.2)
 
     train_transform_compose = A.Compose([
+        # Multi-scale training (0.5x to 2.0x) before cropping to capture both global context and fine details
+        A.RandomScale(
+            scale_limit=(-0.5, 1.0),
+            interpolation=cv2.INTER_LINEAR,
+            mask_interpolation=cv2.INTER_NEAREST,
+            p=1.0
+        ),
+        A.PadIfNeeded(
+            min_height=crop_size[0],
+            min_width=crop_size[1],
+            border_mode=cv2.BORDER_CONSTANT,
+            fill=0,
+            fill_mask=255,
+            p=1.0
+        ),
         A.RandomCrop(height=crop_size[0], width=crop_size[1]),
-        A.HorizontalFlip(p=0.4),
+        A.HorizontalFlip(p=0.5),
         A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.05, rotate_limit=5, p=0.4,
                            border_mode=cv2.BORDER_CONSTANT, fill=0, fill_mask=255),
-        A.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.4),
+        A.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, p=0.5),
+        environmental_effects,
         blur_or_noise,
         
         A.Normalize(mean=mean, std=std, max_pixel_value=255.0),

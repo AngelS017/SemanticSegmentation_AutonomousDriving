@@ -134,19 +134,24 @@ class DiceCrossEntropyLoss(nn.Module):
         torch.Tensor
             The weighted combination of Dice Loss and Cross-Entropy Loss.
         """
-        # LogSoftmax is necessary for NLL (CrossEntropy) and its exp is more 
-        # numerically stable than direct Softmax for the Dice component.
-        log_probs = F.log_softmax(y_pred, dim=1)
-        
-        # 1. Calculate Cross-Entropy using the shared log_probs
-        ce_loss = F.nll_loss(log_probs, y_true, ignore_index=self.ignore_index, weight=self.weight_classes)
-        
-        # 2. Calculate Dice Loss using probabilities derived from shared log_probs
-        probs = torch.exp(log_probs)
-        dice_loss = self.dice_loss_fn(y_pred, y_true, probs=probs)
-        
-        # 3. Weighted sum
-        return (self.weight_dice * dice_loss) + (self.weight_ce * ce_loss)    
+        # Force float32 precision inside the loss to prevent bfloat16 underflow/overflow NaNs
+        # when computing exp(log_probs) and dividing by (union + smooth) for rare/absent classes.
+        with torch.amp.autocast(device_type=y_pred.device.type, enabled=False):
+            y_pred_fp32 = y_pred.float()
+
+            # LogSoftmax is necessary for NLL (CrossEntropy) and its exp is more 
+            # numerically stable than direct Softmax for the Dice component.
+            log_probs = F.log_softmax(y_pred_fp32, dim=1)
+            
+            # 1. Calculate Cross-Entropy using the shared log_probs
+            ce_loss = F.nll_loss(log_probs, y_true, ignore_index=self.ignore_index, weight=self.weight_classes)
+            
+            # 2. Calculate Dice Loss using probabilities derived from shared log_probs
+            probs = torch.exp(log_probs)
+            dice_loss = self.dice_loss_fn(y_pred_fp32, y_true, probs=probs)
+            
+            # 3. Weighted sum
+            return (self.weight_dice * dice_loss) + (self.weight_ce * ce_loss)    
         
         
 

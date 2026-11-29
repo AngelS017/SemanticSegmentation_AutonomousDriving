@@ -1,6 +1,6 @@
 import os
 #os.environ["TORCH_USE_CUDA_DSA"] = "1"
-os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+#os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 import random
@@ -86,7 +86,7 @@ def set_improvement_techniques_training() -> None:
     torch._inductor.config.conv_1x1_as_mm = True       
     torch.backends.cudnn.allow_tf32 = True               
 
-def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor, trial: optuna.Trial = None) -> float:
+def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor, trial: optuna.Trial = None, experiment_name: str = "default") -> float:
     """
     Trains a PyTorch Lightning model using the provided datamodule.
 
@@ -119,6 +119,9 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
         The standard deviation values of the dataset for normalization.
     trial : optuna.Trial, optional
         The Optuna trial object for pruning and tracking metrics, by default None.
+    experiment_name : str, optional
+        Base name of the experiment used to isolate checkpoints under
+        `optuna_checkpoints_{experiment_name}`, by default "default".
 
     Returns
     -------
@@ -171,7 +174,8 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
     datamodule = CityscapesDataModule(
         data_dir=data_dir_absoluto,
         batch_size=config["batch_size"],
-        num_workers=15,
+        num_workers=17,
+        val_num_workers=4,
         mean=mean_dataset,
         std=std_dataset,
         crop_size=config["crop_size"]
@@ -199,7 +203,7 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
         callbacks.append(PyTorchLightningPruningCallback(trial, monitor="val_iou"))
         
         # Checkpoint callback to save the best model for this trial
-        checkpoint_dir = os.path.join(BASE_DIR, "optuna_checkpoints_fully_freezed_upsample+conv2d", f"trial_{trial.number}")
+        checkpoint_dir = os.path.join(BASE_DIR, f"optuna_checkpoints_{experiment_name}", f"trial_{trial.number}")
         checkpoint_callback = ModelCheckpoint(
             dirpath=checkpoint_dir,
             filename="best_model",
@@ -262,7 +266,8 @@ def set_scheduler(min_resource: int = 10, reduction_factor: int = 2) -> optuna.p
 
 
 def objective(trial: optuna.Trial, hyperparameters_space: dict[str, Any], 
-              mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor) -> float:
+              mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor,
+              experiment_name: str = "default") -> float:
     """
     Objective function for Optuna optimization.
     
@@ -276,6 +281,8 @@ def objective(trial: optuna.Trial, hyperparameters_space: dict[str, Any],
         Dataset mean for normalization.
     std_dataset : list or torch.Tensor
         Dataset standard deviation for normalization.
+    experiment_name : str, optional
+        Base name of the experiment for saving trial checkpoints, by default "default".
         
     Returns
     -------
@@ -290,12 +297,12 @@ def objective(trial: optuna.Trial, hyperparameters_space: dict[str, Any],
         else:
             config[key] = value
     
-    return train_model(config, mean_dataset, std_dataset, trial=trial)
+    return train_model(config, mean_dataset, std_dataset, trial=trial, experiment_name=experiment_name)
 
 
 def train_tune_hyperparameters(hyperparameters_space: dict[str, Any],
                                mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor, 
-                               num_trials: int) -> optuna.Study:
+                               num_trials: int, experiment_name: str) -> optuna.Study:
     """
     Runs hyperparameter search with Optuna.
 
@@ -310,6 +317,10 @@ def train_tune_hyperparameters(hyperparameters_space: dict[str, Any],
         The standard deviation values of the dataset for normalization.
     num_trials : int
         The number of hyperparameter trials to run.
+    experiment_name : str
+        Base name of the experiment. Used to build both the Optuna study name
+        (`semantic_segmentation_tuning_{experiment_name}`) and the checkpoint
+        directory (`optuna_checkpoints_{experiment_name}`).
 
     Returns
     -------
@@ -318,7 +329,7 @@ def train_tune_hyperparameters(hyperparameters_space: dict[str, Any],
     """
     # Use SQLite for persistence and to allow optuna-dashboard to connect
     storage_name = "sqlite:///optuna_search.db"
-    study_name = "semantic_segmentation_tuning_fully_freezed_upsample+conv2d"
+    study_name = f"semantic_segmentation_tuning_{experiment_name}"
 
     study = optuna.create_study(
         study_name=study_name,
@@ -333,14 +344,14 @@ def train_tune_hyperparameters(hyperparameters_space: dict[str, Any],
     print(f"  optuna-dashboard {storage_name}")
 
     # Call the objective function using a lambda to pass extra arguments
-    study.optimize(lambda trial: objective(trial, hyperparameters_space, mean_dataset, std_dataset), 
+    study.optimize(lambda trial: objective(trial, hyperparameters_space, mean_dataset, std_dataset, experiment_name), 
                    n_trials=num_trials)
 
     # Save visualization plots
     try:
-        vis.plot_optimization_history(study).write_html("optuna_history.html")
-        vis.plot_param_importances(study).write_html("optuna_importances.html")
-        vis.plot_parallel_coordinate(study).write_html("optuna_parallel.html")
+        vis.plot_optimization_history(study).write_html(f"optuna_history_{experiment_name}.html")
+        vis.plot_param_importances(study).write_html(f"optuna_importances_{experiment_name}.html")
+        vis.plot_parallel_coordinate(study).write_html(f"optuna_parallel_{experiment_name}.html")
         print("Optimization plots saved as HTML files.")
     except Exception as e:
         print(f"Could not save plots: {e}")
@@ -349,8 +360,8 @@ def train_tune_hyperparameters(hyperparameters_space: dict[str, Any],
 
 
 def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module, 
-                   mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor, 
-                   class_weights: torch.Tensor | None = None) -> PyTorchProfiler:
+                   mean_dataset: list[float] | torch.Tensor, std_dataset: list[float] | torch.Tensor,
+                   record_module_names: bool = False) -> PyTorchProfiler:
     """
     Function to profile the model.
 
@@ -364,8 +375,9 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
         The mean values of the dataset for normalization.
     std_dataset : list or torch.Tensor
         The standard deviation values of the dataset for normalization.
-    class_weights : torch.Tensor | None, optional
-        Weights for each class to be used in the loss function, by default None. (Note: currently unused in the function body).
+    record_module_names : bool, optional
+        Whether to record per-module forward hooks (set False to avoid torch.compile graph breaks,
+        True to inspect per-layer timings), by default False.
 
     Returns
     -------
@@ -382,7 +394,8 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
     data_dir_absoluto = os.path.join(BASE_DIR, 'Cityscapes_data')
     # Set model
     model_backbone = U_Net(filters=hyperparameters_space["filters"], dropout_prob=hyperparameters_space["dropout_prob"], 
-                           use_checkpointing=hyperparameters_space["use_checkpointing"])
+                           use_checkpointing=hyperparameters_space["use_checkpointing"],
+                           freeze_encoder=hyperparameters_space.get("freeze_encoder", True))
     driveseg_model = DriveSegmentationLightningModule(model=model_backbone, 
                                                       loss=loss,
                                                       batch_size=hyperparameters_space["batch_size"],
@@ -398,7 +411,8 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
     datamodule = CityscapesDataModule(
         data_dir=data_dir_absoluto,
         batch_size=hyperparameters_space["batch_size"],
-        num_workers=8,
+        num_workers=17,
+        val_num_workers=4,
         mean=mean_dataset,
         std=std_dataset,
         crop_size=hyperparameters_space["crop_size"]
@@ -410,11 +424,13 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
         # Specify the filename for the report
         filename="profile_report",
         # Define the profiling schedule (wait -> warmup -> active)
-        # Total 25 steps
+        # Total 60 steps
         schedule=schedule(wait=10, warmup=10, active=40, repeat=1),
         # Enable memory usage profiling
         profile_memory=True,
         with_stack=True,
+        record_module_names=record_module_names,
+        export_to_chrome=True,
     )
     # Set and train the model with the profiler
     trainer = pl.Trainer(
@@ -428,7 +444,8 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
         enable_model_summary=True,
         enable_progress_bar=False,
         logger=False,
-        enable_checkpointing=False
+        enable_checkpointing=False,
+        gradient_clip_val=1.0
     )
     trainer.fit(driveseg_model, datamodule=datamodule)
 

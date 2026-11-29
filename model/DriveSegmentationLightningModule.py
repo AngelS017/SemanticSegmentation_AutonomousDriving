@@ -43,8 +43,11 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         self.save_hyperparameters(ignore=['model', 'loss'])
 
         self.model = model.to(memory_format=torch.channels_last)
-        self.model = torch.compile(self.model)
-        self.loss = loss
+        # Use dynamic=False so torch.compile generates two optimal static-shape graphs
+        # (one for 512x512 training batches and one for 1024x2048 validation images)
+        # instead of falling back to SymPy symbolic dynamic shapes.
+        self.model = torch.compile(self.model, dynamic=False)
+        self.loss = torch.compile(loss, dynamic=False)
         self.original_image_size = (1024, 2048)
 
         # Set other metrics to track
@@ -52,37 +55,37 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         self.val_mean_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='macro', validate_args=False)
         self.train_mean_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='macro', validate_args=False)
 
-        # We can save the auxiliary tensor of ones and the count map to reconstruct the image from the tiles because
-        # since the size of the original image, crop size, and stride are always the same, we can precompute these tensors.
-        # Calculate the number of tiles
-        num_tiles = ((self.original_image_size[0] - self.hparams.crop_size[0]) // self.hparams.stride[0] + 1) * \
-                    ((self.original_image_size[1] - self.hparams.crop_size[1]) // self.hparams.stride[1] + 1)
-
-        # Create a Gaussian window (patch) with the center value being 1.0
-        h, w = self.hparams.crop_size
-        
-        # 1D Gaussians: exp(-x^2 / (2*sigma^2)). With sigma=0.5, 2*sigma^2 = 0.5
-        gauss_h = torch.exp(-torch.linspace(-1, 1, h)**2 / 0.5)
-        gauss_w = torch.exp(-torch.linspace(-1, 1, w)**2 / 0.5)
-        
-        # 2D Gaussian is the outer product of the two 1D Gaussians
-        gaussian_patch = gauss_h.unsqueeze(1) * gauss_w.unsqueeze(0)
-        
-        # Save the Gaussian patch as a buffer to weight predictions during reconstruction
-        self.register_buffer("gaussian_patch", gaussian_patch.view(1, 1, h, w))
-        
-        # Expand the Gaussian patch to simulate the tiles' contribution
-        gaussian_aux = gaussian_patch.reshape(1, h * w, 1).expand(1, h * w, num_tiles)
-        
-        # Accumulate the overlapping Gaussian patches to create the count_map
-        count_map = torch.nn.functional.fold(input=gaussian_aux,
-                                             output_size=self.original_image_size,
-                                             kernel_size=self.hparams.crop_size,
-                                             stride=self.hparams.stride)
-        
-        # Register the count map as a buffer. 
-        # Using a small epsilon clamp to prevent dividing by 0 at any border edge.
-        self.register_buffer("count_map", count_map.clamp(min=1e-5))
+        # # We can save the auxiliary tensor of ones and the count map to reconstruct the image from the tiles because
+        # # since the size of the original image, crop size, and stride are always the same, we can precompute these tensors.
+        # # Calculate the number of tiles
+        # num_tiles = ((self.original_image_size[0] - self.hparams.crop_size[0]) // self.hparams.stride[0] + 1) * \
+        #             ((self.original_image_size[1] - self.hparams.crop_size[1]) // self.hparams.stride[1] + 1)
+        #
+        # # Create a Gaussian window (patch) with the center value being 1.0
+        # h, w = self.hparams.crop_size
+        # 
+        # # 1D Gaussians: exp(-x^2 / (2*sigma^2)). With sigma=0.5, 2*sigma^2 = 0.5
+        # gauss_h = torch.exp(-torch.linspace(-1, 1, h)**2 / 0.5)
+        # gauss_w = torch.exp(-torch.linspace(-1, 1, w)**2 / 0.5)
+        # 
+        # # 2D Gaussian is the outer product of the two 1D Gaussians
+        # gaussian_patch = gauss_h.unsqueeze(1) * gauss_w.unsqueeze(0)
+        # 
+        # # Save the Gaussian patch as a buffer to weight predictions during reconstruction
+        # self.register_buffer("gaussian_patch", gaussian_patch.view(1, 1, h, w))
+        # 
+        # # Expand the Gaussian patch to simulate the tiles' contribution
+        # gaussian_aux = gaussian_patch.reshape(1, h * w, 1).expand(1, h * w, num_tiles)
+        # 
+        # # Accumulate the overlapping Gaussian patches to create the count_map
+        # count_map = torch.nn.functional.fold(input=gaussian_aux,
+        #                                      output_size=self.original_image_size,
+        #                                      kernel_size=self.hparams.crop_size,
+        #                                      stride=self.hparams.stride)
+        # 
+        # # Register the count map as a buffer. 
+        # # Using a small epsilon clamp to prevent dividing by 0 at any border edge.
+        # self.register_buffer("count_map", count_map.clamp(min=1e-5))
 
         
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -130,28 +133,33 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             The index of the current batch. Lightning Trainer requires this argument.
         """
         images, targets = batch
-        # Apply overlap tile to images
-        image_tiles = self._overlap_tile(images, tile_size=self.hparams.crop_size, stride=self.hparams.stride)
-        image_tiles = image_tiles.to(memory_format=torch.channels_last)
-        
-        # Collect tile predictions into a list and cat at the end.
-        val_batch_size = self.hparams.batch_size
-        tile_outputs = []
-        for i in range(0, image_tiles.size(0), val_batch_size):
-            chunk = image_tiles[i:i+val_batch_size]
-            tile_outputs.append(self.forward(chunk))
+        images = images.to(memory_format=torch.channels_last)
 
-        outputs_logits = torch.cat(tile_outputs, dim=0)
+        # # Apply overlap tile to images
+        # image_tiles = self._overlap_tile(images, tile_size=self.hparams.crop_size, stride=self.hparams.stride)
+        # image_tiles = image_tiles.to(memory_format=torch.channels_last)
+        # 
+        # # Collect tile predictions into a list and cat at the end.
+        # val_batch_size = self.hparams.batch_size
+        # tile_outputs = []
+        # for i in range(0, image_tiles.size(0), val_batch_size):
+        #     chunk = image_tiles[i:i+val_batch_size]
+        #     tile_outputs.append(self.forward(chunk))
+        #
+        # outputs_logits = torch.cat(tile_outputs, dim=0)
+        #
+        # # Reconstruct the full image from tiles
+        # outputs_logits_reconstructed = self._reconstruct_tile(outputs_logits, tile_size=self.hparams.crop_size, stride=self.hparams.stride, 
+        #                                                       original_size=self.original_image_size)
 
-        # Reconstruct the full image from tiles
-        outputs_logits_reconstructed = self._reconstruct_tile(outputs_logits, tile_size=self.hparams.crop_size, stride=self.hparams.stride, 
-                                                              original_size=self.original_image_size)
+        # Full-resolution (1024x2048) forward pass
+        outputs_logits_reconstructed = self.forward(images)
                                                               
-        # Calculate the loss on the full reconstructed image
+        # Calculate the loss on the full image
         loss = self.loss(outputs_logits_reconstructed, targets)
         
         class_prediction = torch.argmax(outputs_logits_reconstructed, dim=1)
-        # Calculate the IoU metric on the full reconstructed image.
+        # Calculate the IoU metric on the full image.
         self.val_mean_iou_metric.update(class_prediction, targets)
 
         self.log('val_loss', loss, on_step=False, on_epoch=True, prog_bar=True)
@@ -209,24 +217,27 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             images = images.to(device, memory_format=torch.channels_last)
             targets = targets.to(device)
             
-            # Apply overlap tile to images
-            image_tiles = self._overlap_tile(images, tile_size=self.hparams.crop_size, stride=self.hparams.stride)
-            image_tiles = image_tiles.to(memory_format=torch.channels_last)
-            
-            # Collect tile predictions into a list and cat at the end.
-            val_batch_size = self.hparams.batch_size
-            tile_outputs = []
-            for i in range(0, image_tiles.size(0), val_batch_size):
-                chunk = image_tiles[i:i+val_batch_size]
-                tile_outputs.append(self.forward(chunk))
-    
-            outputs_logits = torch.cat(tile_outputs, dim=0)
-    
-            # Reconstruct the full image from tiles
-            outputs_logits_reconstructed = self._reconstruct_tile(outputs_logits, tile_size=self.hparams.crop_size, stride=self.hparams.stride, 
-                                                                  original_size=self.original_image_size)
+            # # Apply overlap tile to images
+            # image_tiles = self._overlap_tile(images, tile_size=self.hparams.crop_size, stride=self.hparams.stride)
+            # image_tiles = image_tiles.to(memory_format=torch.channels_last)
+            # 
+            # # Collect tile predictions into a list and cat at the end.
+            # val_batch_size = self.hparams.batch_size
+            # tile_outputs = []
+            # for i in range(0, image_tiles.size(0), val_batch_size):
+            #     chunk = image_tiles[i:i+val_batch_size]
+            #     tile_outputs.append(self.forward(chunk))
+            #
+            # outputs_logits = torch.cat(tile_outputs, dim=0)
+            #
+            # # Reconstruct the full image from tiles
+            # outputs_logits_reconstructed = self._reconstruct_tile(outputs_logits, tile_size=self.hparams.crop_size, stride=self.hparams.stride, 
+            #                                                       original_size=self.original_image_size)
+
+            # Full-resolution (1024x2048) forward pass
+            outputs_logits_reconstructed = self.forward(images)
                                                                   
-            # Calculate the loss on the full reconstructed image
+            # Calculate the loss on the full image
             loss = self.loss(outputs_logits_reconstructed, targets)
             total_loss += loss.item()
             num_batches += 1
@@ -292,12 +303,12 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             for params in self.model.bottleneck.parameters():
                 params.requires_grad = True 
     
-    def on_validation_epoch_end(self) -> None:
-        """
-        Called at the end of the validation epoch.
-        Frees the GPU memory cache to prevent memory fragmentation and memory creep over epochs.
-        """
-        torch.cuda.empty_cache()
+    # def on_validation_epoch_end(self) -> None:
+    #     """
+    #     Called at the end of the validation epoch.
+    #     Frees the GPU memory cache to prevent memory fragmentation and memory creep over epochs.
+    #     """
+    #     torch.cuda.empty_cache()
 
     def configure_optimizers(self) -> dict[str, Any]:
         """
@@ -315,7 +326,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         optimizer = optim.AdamW([{'params': enc_params, 'lr': self.hparams.enc_learning_rate}, 
                                  {'params': dec_params, 'lr': self.hparams.dec_learning_rate}],
                                  weight_decay=self.hparams.weight_decay, 
-                                 foreach=False, fused=False)
+                                 foreach=True, fused=False)
         # Learning Rate Scheduler
         # 1. WarmUp lineal: Sube desde un 10% del LR inicial hasta el 100% durante las primeras 'warmup_epochs'
         warmup_epochs = self.hparams.warmup_epochs
@@ -342,73 +353,73 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             },
         }
 
-    def _overlap_tile(self, image: torch.Tensor, tile_size: tuple[int, int], stride: tuple[int, int]) -> torch.Tensor:
-        """
-        Creates the batch of overlapping tiles from an image.
-        
-        Parameters
-        ----------
-        image : torch.Tensor
-            The input image of shape (1, C, H, W).
-            Where the first dimension is the batch size (always 1).
-        tile_size : tuple
-            The size of the tiles to use for inference.
-        stride : tuple
-            The amount of stride between tiles.
-        
-        Returns
-        -------
-        torch.Tensor
-            All the tiles grouped with shape tile_size
-        """
-        # Apply fold in dimension 2 (height) to get the tiles for each row and dimension 3 (width) to get the tiles for each column
-        overlaping_tiles = image.unfold(dimension=2, size=tile_size[0], step=stride[0]).unfold(dimension=3, size=tile_size[1], step=stride[1])
-        # Permute the dimensions from (B, C, num_tiles_h, num_tiles_w, tile_h, tile_w) to (B, num_tiles_h, num_tiles_w, C, tile_h, tile_w)
-        # Reshape the dimension to get (B * num_tiles_h * num_tiles_w, C, tile_h, tile_w)
-        overlaping_tiles = overlaping_tiles.permute(0, 2, 3, 1, 4, 5).contiguous().view(-1, image.shape[1], tile_size[0], tile_size[1])
-
-        return overlaping_tiles
-    
-    
-    def _reconstruct_tile(self, predictions: torch.Tensor, tile_size: tuple[int, int], 
-                          stride: tuple[int, int], original_size: tuple[int, int]) -> torch.Tensor:
-        """
-        Reconstructs the full image from the batch of overlapping tiles.
-        
-        Parameters
-        ----------
-        predictions : torch.Tensor
-            The predictions of the neural network of shape (B * num_tiles_h * num_tiles_w, C, tile_h, tile_w).
-            Where the batch size is always 1.
-        tile_size : tuple
-            The size of the tiles to use for inference (HxW).
-        stride : tuple
-            The amount of stride between tiles (HxW).
-        original_size : tuple
-            The original size of the images (HxW).
-        
-        Returns
-        -------
-        torch.Tensor
-            The neural network final prediction after reconstructing the image to its original size
-        """
-        num_tiles, num_classes, high, width = predictions.shape
-
-        # Reshape the predictions to the correct shape for fold (1, C*H*W, num_tiles)
-        # Input arrives in channels_last format; .contiguous() materializes to NCHW physical
-        # order so that each tile's C*H*W elements are contiguous for the permute+view.
-        predictions_nchw = predictions.contiguous()
-        
-        # Apply Gaussian weighting to the predictions of each tile
-        predictions_weighted = predictions_nchw * self.gaussian_patch
-        
-        predictions_reshaped = predictions_weighted.permute(1, 2, 3, 0).reshape(1, num_classes*high*width, num_tiles)
-
-        # Reconstruct the image from the tiles to the original size of the images in validation  
-        reconstructed_tiles = torch.nn.functional.fold(input=predictions_reshaped,
-                                                       output_size=original_size,
-                                                       kernel_size=tile_size,
-                                                       stride=stride)
-        
-        final_prediction = reconstructed_tiles / self.count_map
-        return final_prediction
+    # def _overlap_tile(self, image: torch.Tensor, tile_size: tuple[int, int], stride: tuple[int, int]) -> torch.Tensor:
+    #     """
+    #     Creates the batch of overlapping tiles from an image.
+    #     
+    #     Parameters
+    #     ----------
+    #     image : torch.Tensor
+    #         The input image of shape (1, C, H, W).
+    #         Where the first dimension is the batch size (always 1).
+    #     tile_size : tuple
+    #         The size of the tiles to use for inference.
+    #     stride : tuple
+    #         The amount of stride between tiles.
+    #     
+    #     Returns
+    #     -------
+    #     torch.Tensor
+    #         All the tiles grouped with shape tile_size
+    #     """
+    #     # Apply fold in dimension 2 (height) to get the tiles for each row and dimension 3 (width) to get the tiles for each column
+    #     overlaping_tiles = image.unfold(dimension=2, size=tile_size[0], step=stride[0]).unfold(dimension=3, size=tile_size[1], step=stride[1])
+    #     # Permute the dimensions from (B, C, num_tiles_h, num_tiles_w, tile_h, tile_w) to (B, num_tiles_h, num_tiles_w, C, tile_h, tile_w)
+    #     # Reshape the dimension to get (B * num_tiles_h * num_tiles_w, C, tile_h, tile_w)
+    #     overlaping_tiles = overlaping_tiles.permute(0, 2, 3, 1, 4, 5).contiguous().view(-1, image.shape[1], tile_size[0], tile_size[1])
+    #
+    #     return overlaping_tiles
+    # 
+    # 
+    # def _reconstruct_tile(self, predictions: torch.Tensor, tile_size: tuple[int, int], 
+    #                       stride: tuple[int, int], original_size: tuple[int, int]) -> torch.Tensor:
+    #     """
+    #     Reconstructs the full image from the batch of overlapping tiles.
+    #     
+    #     Parameters
+    #     ----------
+    #     predictions : torch.Tensor
+    #         The predictions of the neural network of shape (B * num_tiles_h * num_tiles_w, C, tile_h, tile_w).
+    #         Where the batch size is always 1.
+    #     tile_size : tuple
+    #         The size of the tiles to use for inference (HxW).
+    #     stride : tuple
+    #         The amount of stride between tiles (HxW).
+    #     original_size : tuple
+    #         The original size of the images (HxW).
+    #     
+    #     Returns
+    #     -------
+    #     torch.Tensor
+    #         The neural network final prediction after reconstructing the image to its original size
+    #     """
+    #     num_tiles, num_classes, high, width = predictions.shape
+    #
+    #     # Reshape the predictions to the correct shape for fold (1, C*H*W, num_tiles)
+    #     # Input arrives in channels_last format; .contiguous() materializes to NCHW physical
+    #     # order so that each tile's C*H*W elements are contiguous for the permute+view.
+    #     predictions_nchw = predictions.contiguous()
+    #     
+    #     # Apply Gaussian weighting to the predictions of each tile
+    #     predictions_weighted = predictions_nchw * self.gaussian_patch
+    #     
+    #     predictions_reshaped = predictions_weighted.permute(1, 2, 3, 0).reshape(1, num_classes*high*width, num_tiles)
+    #
+    #     # Reconstruct the image from the tiles to the original size of the images in validation  
+    #     reconstructed_tiles = torch.nn.functional.fold(input=predictions_reshaped,
+    #                                                    output_size=original_size,
+    #                                                    kernel_size=tile_size,
+    #                                                    stride=stride)
+    #     
+    #     final_prediction = reconstructed_tiles / self.count_map
+    #     return final_prediction
