@@ -3,11 +3,13 @@ import os
 #os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
+import gc
 import random
 import shutil
 from typing import Any
 import numpy as np
 import torch
+from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, Callback
@@ -106,7 +108,6 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
         - "freeze_encoder" (bool): Whether to freeze the ResNet34 encoder weights.
         - "batch_size" (int): Number of samples per training batch.
         - "crop_size" (tuple): Spatial size (H, W) of training crops.
-        - "stride" (tuple): Stride (H, W) used during validation overlap-tiling.
         - "max_epochs" (int): Maximum number of training epochs.
         - "filters" (list | None): Channel sizes for custom U-Net encoder; None selects ResNet34.
         - "use_checkpointing" (bool | list[bool]): Gradient checkpointing per block.
@@ -163,7 +164,6 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
                                                       max_epochs=config["max_epochs"],
                                                       weight_decay=config["weight_decay"],
                                                       crop_size=config["crop_size"],
-                                                      stride=config["stride"],
                                                       warmup_epochs=config["warmup_epochs"],
                                                       unfreeze_epoch=config["unfreeze_epoch"])
 
@@ -218,18 +218,34 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
         
     trainer.callbacks.extend(callbacks)
 
+    pruned = False
     try:
         trainer.fit(driveseg_model, datamodule=datamodule)
+        val_iou = trainer.callback_metrics.get("val_iou", torch.tensor(0.0)).item()
     except optuna.exceptions.TrialPruned:
+        pruned = True
         # If the trial is pruned, delete its checkpoint folder to save disk space
         if trial is not None and 'checkpoint_dir' in locals() and os.path.exists(checkpoint_dir):
             shutil.rmtree(checkpoint_dir, ignore_errors=True)
             # Update the user attribute to reflect that the file no longer exists
             trial.set_user_attr("checkpoint_path", "Deleted due to Pruning")
-        raise  # Re-raise so Optuna registers the trial as pruned
+    finally:
+        # Explicitly shut down ALL persistent DataLoader worker pools so processes and /dev/shm
+        # are 100% freed immediately (including when TrialPruned aborts fit() mid-validation).
+        for obj in gc.get_objects():
+            if type(obj) is _MultiProcessingDataLoaderIter:
+                obj._shutdown_workers()
+        trainer.strategy.teardown()
+        del trainer, driveseg_model, model_backbone, datamodule
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    if pruned:
+        # Raise a clean TrialPruned with no traceback holding trainer.fit() frames
+        raise optuna.exceptions.TrialPruned() from None
 
     # Return the best metric for Optuna to optimize
-    return trainer.callback_metrics.get("val_iou", torch.tensor(0.0)).item()
+    return val_iou
 
 
 
@@ -404,7 +420,6 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
                                                       max_epochs=1,
                                                       weight_decay=hyperparameters_space["weight_decay"],
                                                       crop_size=hyperparameters_space["crop_size"],
-                                                      stride=hyperparameters_space["stride"],
                                                       warmup_epochs=hyperparameters_space["warmup_epochs"],
                                                       unfreeze_epoch=hyperparameters_space["unfreeze_epoch"])
     # Set datamodule

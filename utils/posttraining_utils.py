@@ -69,7 +69,7 @@ def load_checkpoint(checkpoint_path, model, loss, device="cuda"):
 
     Since 'model' and 'loss' were excluded from save_hyperparameters() during
     training, they must be provided when loading the checkpoint.
-    The remaining hyperparameters (enc_learning_rate, dec_learning_rate, crop_size, stride, etc.) are
+    The remaining hyperparameters (enc_learning_rate, dec_learning_rate, crop_size, etc.) are
     automatically restored from the checkpoint.
 
     Parameters
@@ -130,6 +130,21 @@ def load_checkpoint(checkpoint_path, model, loss, device="cuda"):
     return lightning_module
 
 def predict_pytorch_example(model, mean, std, device='cuda'):
+    """
+    Runs PyTorch inference on three sample Cityscapes validation images
+    (Frankfurt, Lindau, Munster) and plots original, ground truth, and predicted masks.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Trained segmentation model in evaluation mode.
+    mean : list[float] | torch.Tensor
+        Channel-wise normalization mean.
+    std : list[float] | torch.Tensor
+        Channel-wise normalization standard deviation.
+    device : str, optional
+        Target inference device ('cuda' or 'cpu'), by default 'cuda'.
+    """
     # Images to predict
     image_frankfurt_path = './Cityscapes_data/leftImg8bit/val/frankfurt/frankfurt_000000_015676_leftImg8bit.png'
     image_lindau_path = './Cityscapes_data/leftImg8bit/val/lindau/lindau_000024_000019_leftImg8bit.png'
@@ -286,6 +301,23 @@ def export_model_onnx(model, output_path, name_model, input_size=(1, 3, 1024, 20
                                     'output': {0: 'batch_size'}})
 
 def predict_onnx(model_path, images_dir, output_dir, mean, std):
+    """
+    Runs ONNX Runtime inference with TensorRT FP16 acceleration and GPU I/O Binding
+    over all images in `images_dir`, saving colorized masks and overlays to `output_dir`.
+
+    Parameters
+    ----------
+    model_path : str
+        Path to the exported `.onnx` model file.
+    images_dir : str
+        Root directory containing input RGB images (searched recursively).
+    output_dir : str
+        Destination directory where predicted masks and overlays are saved.
+    mean : list[float] | torch.Tensor
+        Channel-wise normalization mean.
+    std : list[float] | torch.Tensor
+        Channel-wise normalization standard deviation.
+    """
     # 1. Convert mean/std to numpy arrays for the preprocessing pipeline
     if isinstance(mean, torch.Tensor):
         mean = mean.numpy()
@@ -400,7 +432,7 @@ def predict_onnx(model_path, images_dir, output_dir, mean, std):
         pred_path = os.path.join(current_output_dir, f"{base_name}_pred.png")
         # Save as BGR for OpenCV
         cv2.imwrite(overlay_path, cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR))
-        # Guardar la máscara coloreada en lugar de los índices (que se ven negros)
+        # Save the colorized mask instead of raw class indices (which appear dark)
         cv2.imwrite(pred_path, cv2.cvtColor(colored_mask, cv2.COLOR_RGB2BGR))
         # Clear bindings for the next iteration
         io.clear_binding_inputs()

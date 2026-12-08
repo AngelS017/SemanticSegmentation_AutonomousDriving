@@ -23,9 +23,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
     max_epochs : int
         Maximum number of training epochs.
     crop_size : tuple[int, int]
-        Size of the image crops used during training and validation.
-    stride : tuple[int, int]
-        Stride used for the overlap-tile strategy during validation.
+        Size of the image crops used during training.
     weight_decay : float, optional
         Weight decay (L2 penalty) for the optimizer, by default 1e-2.
     warmup_epochs : int, optional
@@ -34,7 +32,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         Epoch number at which to unfreeze the encoder layers, by default 10.
     """
     def __init__(self, model: torch.nn.Module, loss: torch.nn.Module, batch_size: int = 8, enc_learning_rate: float = 1e-5, dec_learning_rate: float = 1e-3, 
-                 max_epochs: int = 300, crop_size: tuple[int, int] = (512, 512), stride: tuple[int, int] = (256, 256), weight_decay: float = 1e-5,
+                 max_epochs: int = 300, crop_size: tuple[int, int] = (512, 512), weight_decay: float = 1e-5,
                  warmup_epochs: int = 5, unfreeze_epoch: int | None = None):
         super().__init__()
 
@@ -44,7 +42,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
 
         self.model = model.to(memory_format=torch.channels_last)
         # Use dynamic=False so torch.compile generates two optimal static-shape graphs
-        # (one for 512x512 training batches and one for 1024x2048 validation images)
+        # (one for training crop batches and one for 1024x2048 validation images)
         # instead of falling back to SymPy symbolic dynamic shapes.
         self.model = torch.compile(self.model, dynamic=False)
         self.loss = torch.compile(loss, dynamic=False)
@@ -194,15 +192,17 @@ class DriveSegmentationLightningModule(pl.LightningModule):
     @torch.no_grad()
     def evaluate_model(self, dataloader: torch.utils.data.DataLoader, device: str | torch.device = 'cuda') -> dict[str, float]:
         """
-        Evaluates the model on a given dataloader, calculating the loss, mean IoU, and per-class IoU.
-        Uses overlap tiling to process high-resolution images correctly.
+        Evaluates the model on a given dataloader using the same bf16-mixed precision
+        and full-resolution (1024x2048) pipeline as validation_step, calculating the loss,
+        mean IoU, and per-class IoU.
         """
         self.eval()
         self.to(device)
-        
-        # Initialize metrics locally
-        mean_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='macro').to(device)
-        class_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='none').to(device)
+        device_type = torch.device(device).type
+
+        # Initialize metrics locally (matching validation_step)
+        mean_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='macro', validate_args=False).to(device)
+        class_iou_metric = MulticlassJaccardIndex(num_classes=19, ignore_index=255, average='none', validate_args=False).to(device)
         
         # Tensor to accumulate pixel counts for each class to analyze imbalance
         pixel_counts = torch.zeros(19, dtype=torch.long, device=device)
@@ -214,8 +214,8 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         
         for batch in tqdm(dataloader, desc="Evaluating Model"):
             images, targets = batch
-            images = images.to(device, memory_format=torch.channels_last)
-            targets = targets.to(device)
+            images = images.to(device, memory_format=torch.channels_last, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
             
             # # Apply overlap tile to images
             # image_tiles = self._overlap_tile(images, tile_size=self.hparams.crop_size, stride=self.hparams.stride)
@@ -234,10 +234,11 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             # outputs_logits_reconstructed = self._reconstruct_tile(outputs_logits, tile_size=self.hparams.crop_size, stride=self.hparams.stride, 
             #                                                       original_size=self.original_image_size)
 
-            # Full-resolution (1024x2048) forward pass
-            outputs_logits_reconstructed = self.forward(images)
+            # Full-resolution (1024x2048) forward pass in bf16-mixed (matching Trainer precision="bf16-mixed")
+            with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=(device_type == "cuda")):
+                outputs_logits_reconstructed = self.forward(images)
                                                                   
-            # Calculate the loss on the full image
+            # Calculate the loss on the full image (DiceCrossEntropyLoss computes internally in FP32)
             loss = self.loss(outputs_logits_reconstructed, targets)
             total_loss += loss.item()
             num_batches += 1
@@ -294,6 +295,10 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         return results
 
     def on_train_epoch_start(self) -> None:
+        """
+        Unfreezes ResNet34 `layer3` and `bottleneck` (`layer4`) at `unfreeze_epoch`
+        and resets/recompiles TorchDynamo so AOTAutograd includes them in the backward graph.
+        """
         # Apply Gradual Unfreezing / Partial Fine-Tuning strategy.
         if self.hparams.unfreeze_epoch is not None and self.model.use_resnet and self.current_epoch == self.hparams.unfreeze_epoch:
             print("Unfreezing layers of ResNet34 (layer3 and bottleneck) for fine-tuning. Starting epoch: ", self.current_epoch)
@@ -301,7 +306,13 @@ class DriveSegmentationLightningModule(pl.LightningModule):
             for params in self.model.encoder['layer3'].parameters():
                 params.requires_grad = True
             for params in self.model.bottleneck.parameters():
-                params.requires_grad = True 
+                params.requires_grad = True
+
+            # Reset TorchDynamo cache and recompile so AOTAutograd includes layer3 and bottleneck
+            # in the compiled backward graph (in-place requires_grad=True does not trigger a guard).
+            torch.compiler.reset()
+            orig_model = getattr(self.model, "_orig_mod", self.model)
+            self.model = torch.compile(orig_model, dynamic=False)
     
     # def on_validation_epoch_end(self) -> None:
     #     """
@@ -328,7 +339,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
                                  weight_decay=self.hparams.weight_decay, 
                                  foreach=True, fused=False)
         # Learning Rate Scheduler
-        # 1. WarmUp lineal: Sube desde un 10% del LR inicial hasta el 100% durante las primeras 'warmup_epochs'
+        # 1. Linear warmup: ramps LR from 10% to 100% of the initial LR over `warmup_epochs`
         warmup_epochs = self.hparams.warmup_epochs
         warmup_scheduler = optim.lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
         
