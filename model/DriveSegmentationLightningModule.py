@@ -296,19 +296,20 @@ class DriveSegmentationLightningModule(pl.LightningModule):
 
     def on_train_epoch_start(self) -> None:
         """
-        Unfreezes ResNet34 `layer3` and `bottleneck` (`layer4`) at `unfreeze_epoch`
-        and resets/recompiles TorchDynamo so AOTAutograd includes them in the backward graph.
+        Unfreezes the full ResNet34 encoder (`stem`, `layer1`, `layer2`, `layer3`)
+        and `bottleneck` (`layer4`) at `unfreeze_epoch`, then resets/recompiles
+        TorchDynamo so AOTAutograd includes all encoder layers in the backward graph.
         """
-        # Apply Gradual Unfreezing / Partial Fine-Tuning strategy.
+        # Apply Gradual Unfreezing (full encoder fine-tuning) strategy.
         if self.hparams.unfreeze_epoch is not None and self.model.use_resnet and self.current_epoch == self.hparams.unfreeze_epoch:
-            print("Unfreezing layers of ResNet34 (layer3 and bottleneck) for fine-tuning. Starting epoch: ", self.current_epoch)
-            # Unfreeze the encoder layer3 and bottleneck (layer4) from the ResNet34.
-            for params in self.model.encoder['layer3'].parameters():
+            print("Unfreezing full ResNet34 encoder (stem, layer1-3, and bottleneck) for fine-tuning. Starting epoch: ", self.current_epoch)
+            # Unfreeze the entire ResNet34 encoder and bottleneck (layer4).
+            for params in self.model.encoder.parameters():
                 params.requires_grad = True
             for params in self.model.bottleneck.parameters():
                 params.requires_grad = True
 
-            # Reset TorchDynamo cache and recompile so AOTAutograd includes layer3 and bottleneck
+            # Reset TorchDynamo cache and recompile so AOTAutograd includes all unfrozen layers
             # in the compiled backward graph (in-place requires_grad=True does not trigger a guard).
             torch.compiler.reset()
             orig_model = getattr(self.model, "_orig_mod", self.model)
