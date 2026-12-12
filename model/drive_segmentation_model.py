@@ -7,7 +7,8 @@ from model.blocks import UpsamplingBlock
 
 class U_Net(nn.Module):
     """
-    U-Net architecture with a pretrained ResNet34 encoder for semantic segmentation.
+    U-Net architecture with a pretrained ResNet34 encoder and a 32-channel
+    full-resolution (1:1) skip connection block for semantic segmentation.
 
     Parameters
     ----------
@@ -34,6 +35,25 @@ class U_Net(nn.Module):
             raise ValueError(f"use_checkpointing list must have length {num_stages}")
 
         self.use_checkpointing = any(use_checkpointing)
+
+        # ====================
+        # Full-Resolution (1:1) Skip Connection Block
+        # ====================
+        # Placed outside `self.encoder` so its randomly initialized weights train
+        # from epoch 0 alongside the decoder (never frozen with ImageNet weights).
+        self.full_res_skip = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(),
+            nn.Conv2d(32, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(),
+        )
+        for model_layer in self.full_res_skip.modules():
+            if isinstance(model_layer, nn.Conv2d):
+                nn.init.kaiming_normal_(model_layer.weight, nonlinearity='relu')
+                if model_layer.bias is not None:
+                    nn.init.constant_(model_layer.bias, 0)
 
         # ====================
         # Contracting Path (Encoder - ResNet34)
@@ -73,8 +93,8 @@ class U_Net(nn.Module):
             # Up4: 64 -> upsample to 64 + 64 (skip0) -> 64
             UpsamplingBlock(in_channels=64, out_channels=64, skip_channels=64, dropout_prob=dropout_prob,
                             use_checkpointing=use_checkpointing[3]),
-            # Up5: 64 -> upsample to 32 (no skip) -> 32
-            UpsamplingBlock(in_channels=64, out_channels=32, skip_channels=0, dropout_prob=dropout_prob,
+            # Up5: 64 -> upsample to 32 + 32 (skip_full) -> 32
+            UpsamplingBlock(in_channels=64, out_channels=32, skip_channels=32, dropout_prob=dropout_prob,
                             use_checkpointing=use_checkpointing[4]),
         ])
         self.output_conv = nn.Conv2d(32, num_classes, kernel_size=1)
@@ -99,6 +119,11 @@ class U_Net(nn.Module):
             x.requires_grad_(True)
 
         # ====================
+        # Full-Resolution (1:1) Skip Connection
+        # ====================
+        skip_full = self.full_res_skip(x)       # H, W, 32 channels
+
+        # ====================
         # Encoder (ResNet34)
         # ====================
         skip0 = self.encoder['stem'](x)         # H/2, W/2, 64 channels
@@ -119,7 +144,7 @@ class U_Net(nn.Module):
         x = self.decoder[1](x, skip2)        # Up 2
         x = self.decoder[2](x, skip1)        # Up 3
         x = self.decoder[3](x, skip0)        # Up 4
-        x = self.decoder[4](x, None)         # Up 5 (No skip connection)
+        x = self.decoder[4](x, skip_full)    # Up 5 (Full-resolution 1:1 skip connection)
 
         # ====================
         # Final output

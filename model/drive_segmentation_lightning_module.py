@@ -333,6 +333,8 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         # AdamW Optimizer
         enc_params = list(self.model.encoder.parameters()) + list(self.model.bottleneck.parameters())
         dec_params = list(self.model.decoder.parameters()) + list(self.model.output_conv.parameters())
+        if getattr(self.model, "full_res_skip", None) is not None:
+            dec_params += list(self.model.full_res_skip.parameters())
         
         optimizer = optim.AdamW([{'params': enc_params, 'lr': self.hparams.enc_learning_rate}, 
                                  {'params': dec_params, 'lr': self.hparams.dec_learning_rate}],
