@@ -301,7 +301,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         TorchDynamo so AOTAutograd includes all encoder layers in the backward graph.
         """
         # Apply Gradual Unfreezing (full encoder fine-tuning) strategy.
-        if self.hparams.unfreeze_epoch is not None and self.model.use_resnet and self.current_epoch == self.hparams.unfreeze_epoch:
+        if self.current_epoch == self.hparams.unfreeze_epoch:
             print("Unfreezing full ResNet34 encoder (stem, layer1-3, and bottleneck) for fine-tuning. Starting epoch: ", self.current_epoch)
             # Unfreeze the entire ResNet34 encoder and bottleneck (layer4).
             for params in self.model.encoder.parameters():

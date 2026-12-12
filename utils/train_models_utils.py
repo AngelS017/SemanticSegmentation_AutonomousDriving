@@ -14,10 +14,10 @@ from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, Callback
 
-from CityscapesDataModule import CityscapesDataModule
-from model.DriveSegmentationModel import U_Net
-from model.DriveSegmentationLightningModule import DriveSegmentationLightningModule
-from Dice_CrossEntropy_Loss import DiceCrossEntropyLoss
+from cityscapes_datamodule import CityscapesDataModule
+from model.drive_segmentation_model import U_Net
+from model.drive_segmentation_lightning_module import DriveSegmentationLightningModule
+from dice_crossentropy_loss import DiceCrossEntropyLoss
 
 import optuna
 from optuna.integration import PyTorchLightningPruningCallback
@@ -109,8 +109,7 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
         - "batch_size" (int): Number of samples per training batch.
         - "crop_size" (tuple): Spatial size (H, W) of training crops.
         - "max_epochs" (int): Maximum number of training epochs.
-        - "filters" (list | None): Channel sizes for custom U-Net encoder; None selects ResNet34.
-        - "use_checkpointing" (bool | list[bool]): Gradient checkpointing per block.
+        - "use_checkpointing" (bool | list[bool]): Gradient checkpointing per decoder stage.
         - "warmup_epochs" (int): Number of epochs for learning rate warmup.
         - "unfreeze_epoch" (int): Epoch at which to unfreeze the encoder.
         - "grad_accum" (int): Number of batches to accumulate gradients.
@@ -139,14 +138,14 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
     loss = DiceCrossEntropyLoss(ignore_index=255, weight_dice=config["weight_dice"], 
                                 weight_classes=weight_classes)
     
-    model_backbone = U_Net(filters=config["filters"], dropout_prob=config["dropout_prob"], 
+    model_backbone = U_Net(dropout_prob=config["dropout_prob"], 
                            use_checkpointing=config["use_checkpointing"], 
                            freeze_encoder=config["freeze_encoder"])
     
     # Run abstract summary on CPU to avoid CUDA errors with checkpointing
     # ====================
     """
-    model_summary = U_Net(filters=config["filters"], dropout_prob=config["dropout_prob"], 
+    model_summary = U_Net(dropout_prob=config["dropout_prob"], 
                           use_checkpointing=False, 
                           freeze_encoder=config["freeze_encoder"])
     print(summary(model_summary, input_size=(config["batch_size"], 3, config["crop_size"][0], config["crop_size"][1]), 
@@ -409,7 +408,7 @@ def model_profiler(hyperparameters_space: dict[str, Any], loss: torch.nn.Module,
     
     data_dir_absoluto = os.path.join(BASE_DIR, 'Cityscapes_data')
     # Set model
-    model_backbone = U_Net(filters=hyperparameters_space["filters"], dropout_prob=hyperparameters_space["dropout_prob"], 
+    model_backbone = U_Net(dropout_prob=hyperparameters_space["dropout_prob"], 
                            use_checkpointing=hyperparameters_space["use_checkpointing"],
                            freeze_encoder=hyperparameters_space.get("freeze_encoder", True))
     driveseg_model = DriveSegmentationLightningModule(model=model_backbone, 

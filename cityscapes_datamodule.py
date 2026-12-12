@@ -3,7 +3,7 @@ import lightning.pytorch as pl
 from torchvision import datasets
 from torch.utils.data import DataLoader
 
-from utils import preprocesing_utils
+from utils import preprocessing_utils
 
 
 class CityscapesDataModule(pl.LightningDataModule):
@@ -52,7 +52,7 @@ class CityscapesDataModule(pl.LightningDataModule):
         stage : str | None, optional
             The stage of training (fit, test, etc.), by default None.
         """
-        transforms = preprocesing_utils.create_transforms(mean=self.mean, std=self.std, crop_size=self.crop_size)
+        transforms = preprocessing_utils.create_transforms(mean=self.mean, std=self.std, crop_size=self.crop_size)
         self.train_transform = transforms['train']
         self.val_test_transform = transforms['val_test']
 
