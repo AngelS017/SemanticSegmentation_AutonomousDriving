@@ -11,8 +11,8 @@ import albumentations as A
 from albumentations.pytorch import ToTensorV2
 import matplotlib.pyplot as plt
 
-from model.DriveSegmentationModel import U_Net
-from model.DriveSegmentationLightningModule import DriveSegmentationLightningModule
+from model.drive_segmentation_model import U_Net
+from model.drive_segmentation_lightning_module import DriveSegmentationLightningModule
 
 CITYSCAPES_PALETTE = np.array([
         [128,  64, 128],   # 0  road
@@ -97,10 +97,10 @@ def load_checkpoint(checkpoint_path, model, loss, device="cuda"):
 
     Examples
     --------
-    >>> from model.DriveSegmentationModel import U_Net
+    >>> from model.drive_segmentation_model import U_Net
     >>> import torch.nn as nn
     >>>
-    >>> model = U_Net(filters=[64, 128, 256, 512, 1024], dropout_prob=0.0)
+    >>> model = U_Net(dropout_prob=0.0)
     >>> loss = nn.CrossEntropyLoss(ignore_index=255)
     >>> lightning_module = load_checkpoint(
     ...     checkpoint_path='/home/user/models/unet_best.ckpt',

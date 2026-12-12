@@ -300,7 +300,7 @@ class DriveSegmentationLightningModule(pl.LightningModule):
         and resets/recompiles TorchDynamo so AOTAutograd includes them in the backward graph.
         """
         # Apply Gradual Unfreezing / Partial Fine-Tuning strategy.
-        if self.hparams.unfreeze_epoch is not None and self.model.use_resnet and self.current_epoch == self.hparams.unfreeze_epoch:
+        if self.hparams.unfreeze_epoch is not None and isinstance(self.model.encoder, torch.nn.ModuleDict) and self.current_epoch == self.hparams.unfreeze_epoch:
             print("Unfreezing layers of ResNet34 (layer3 and bottleneck) for fine-tuning. Starting epoch: ", self.current_epoch)
             # Unfreeze the encoder layer3 and bottleneck (layer4) from the ResNet34.
             for params in self.model.encoder['layer3'].parameters():

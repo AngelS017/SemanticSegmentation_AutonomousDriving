@@ -49,16 +49,20 @@ The full pipeline is built for **high performance and reproducibility**:
     ├── optuna_search.db                               # Optuna study database
     │   
     ├── model
-    |   ├── DriveSegmentationLightningModule.py        # LightningModule: training, validation, scheduling
-    |   └── DriveSegmentationModel.py                  # U-Net / ResNet34 architecture definition
+    |   ├── __init__.py                                # Package exports
+    |   ├── blocks.py                                  # Shared DownsamplingBlock and UpsamplingBlock modules
+    |   ├── custom_unet.py                             # Custom U-Net from scratch (initial baseline)
+    |   ├── drive_segmentation_lightning_module.py     # LightningModule: training, validation, scheduling
+    |   └── drive_segmentation_model.py                # U-Net with ResNet34 encoder architecture definition
     │   
     ├── utils
-    |   ├── posttraining_utils.py                      # Checkpointing, ONNX export, TensorRT inference
-    |   ├── preprocesing_utils.py                      # Albumentations pipeline, class weights, label mapping
-    |   └── trainmodels_utils.py                       # Optuna integration, profiling, training orchestration
+    |   ├── __init__.py                                # Package exports
+    |   ├── post_training_utils.py                     # Checkpointing, ONNX export, TensorRT inference
+    |   ├── preprocessing_utils.py                     # Albumentations pipeline, class weights, label mapping
+    |   └── train_models_utils.py                      # Optuna integration, profiling, training orchestration
     │
-    ├── CityscapesDataModule.py                        # PyTorch Lightning DataModule for Cityscapes
-    ├── Dice_CrossEntropy_Loss.py                      # Custom Dice + Cross-Entropy combined loss
+    ├── cityscapes_datamodule.py                       # PyTorch Lightning DataModule for Cityscapes
+    ├── dice_crossentropy_loss.py                      # Custom Dice + Cross-Entropy combined loss
     │
     ├── best_model                                     # Saved PyTorch checkpoints and ONNX model
     ├── Cityscapes_data                                # Raw Cityscapes dataset (not included in repo)
