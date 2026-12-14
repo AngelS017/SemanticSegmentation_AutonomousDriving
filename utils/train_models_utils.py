@@ -236,8 +236,12 @@ def train_model(config: dict[str, Any], mean_dataset: list[float] | torch.Tensor
                 obj._shutdown_workers()
         trainer.strategy.teardown()
         del trainer, driveseg_model, model_backbone, datamodule
+        # Reset TorchDynamo/Inductor caches between trials so compiled graphs and CUDA buffers
+        # do not accumulate across pruned trials that never reach unfreeze_epoch.
+        torch.compiler.reset()
         gc.collect()
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
     if pruned:
         # Raise a clean TrialPruned with no traceback holding trainer.fit() frames

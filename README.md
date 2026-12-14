@@ -27,13 +27,13 @@
 
 This project tackles the complete lifecycle of a **Semantic Segmentation** system designed for **Autonomous Driving**: from data preprocessing and model design, through rigorous hyperparameter optimization, to real-time deployment on GPU.
 
-The work began with a **custom U-Net trained from scratch** (filter dimensions `[32, 64, 128, 512, 1024]`). This baseline reached a mean IoU of only ~0.20, confirming that training a deep encoder on a limited dataset from random initialization is insufficient for this task. The architecture was then restructured to leverage **Transfer Learning**: the custom encoder was replaced with a pretrained **ResNet34** (ImageNet weights) and a **Gradual Unfreezing** strategy was explored to fine-tune deeper encoder layers during training. Combined with multi-scale data augmentation, `512×1024` training crops, and full-resolution validation, this raised the final mIoU to **0.7080**.
+The work began with a **custom U-Net trained from scratch** (filter dimensions `[32, 64, 128, 512, 1024]`). This baseline reached a mean IoU of only ~0.20, confirming that training a deep encoder on a limited dataset from random initialization is insufficient for this task. The architecture was then restructured to leverage **Transfer Learning**: the custom encoder was replaced with a pretrained **ResNet34** (ImageNet weights) with **Gradual Unfreezing** (`layer3` & `layer4` → **0.7080 mIoU**), and then extended with a **32-channel Full-Resolution (`1:1`) Skip Connection** operating directly at native input resolution before the stride-2 ResNet34 stem. Combined with multi-scale data augmentation, `512×1024` training crops, and full-resolution validation, this raised validation mIoU to **0.7205** (**0.4868** Boundary mIoU at ±5 px and **0.7310** mIoU across the 12 core driving-critical classes).
 
 The full pipeline is built for **high performance and reproducibility**:
 - **PyTorch Lightning** provides the structured training loop with mixed-precision support and metric tracking.
 - **Optuna** automates the hyperparameter search with Bayesian sampling and early stopping.
 - **Full-resolution validation** evaluates complete `1024×2048` images directly in `bf16-mixed` without overlap-tiling overhead, cutting training time significantly while preserving full spatial context.
-- For deployment, the model is exported to **ONNX** and accelerated with **TensorRT**, achieving **~116 FPS** — well above real-time requirements.
+- For deployment, the model is exported to **ONNX** and accelerated with **TensorRT**, achieving **~100–101.5 FPS** at full `1024×2048` resolution — well above real-time requirements.
 
 </br>
 
@@ -53,7 +53,7 @@ The full pipeline is built for **high performance and reproducibility**:
     |   ├── blocks.py                                  # Shared DownsamplingBlock and UpsamplingBlock modules
     |   ├── custom_unet.py                             # Custom U-Net from scratch (initial baseline)
     |   ├── drive_segmentation_lightning_module.py     # LightningModule: training, validation, scheduling
-    |   └── drive_segmentation_model.py                # U-Net with ResNet34 encoder architecture definition
+    |   └── drive_segmentation_model.py                # U-Net with ResNet34 encoder + 32-ch full-res (1:1) skip
     │   
     ├── utils
     |   ├── __init__.py                                # Package exports
@@ -97,10 +97,10 @@ The project was developed and tested under the following hardware and software c
 To maximize semantic segmentation performance and training stability, several advanced techniques were implemented:
 
 - **Data Augmentation Pipeline**: A robust multi-scale preprocessing and augmentation pipeline is implemented using `Albumentations`. Training applies `RandomScale` (`0.5×` to `2.0×`) followed by `PadIfNeeded` and `512×1024` random cropping (preserving the native `1:2` Cityscapes aspect ratio), horizontal flipping, subtle `ShiftScaleRotate`, color jittering, environmental robustness effects (`CLAHE`, `RandomShadow`, `RandomFog`, `RandomRain`), and moderate Gaussian blur/sharpening.
-- **Model Architecture**: A robust **U-Net** decoder paired with a pretrained **ResNet34** encoder. Support for gradient checkpointing is included to minimize VRAM usage, allowing for larger batch sizes. The code also allows for generating a custom U-Net architecture with a variable number of encoder and decoder layers. The decoder convolutional weights are initialized using **Kaiming Normal (He)** initialization for optimal gradient flow with ReLU activations.
-- **Gradual Unfreezing / Partial Fine-Tuning**: The training loop is designed so the ResNet encoder starts frozen to allow the custom decoder to stabilize. Specific deeper layers (like the `layer3` and `layer4` bottlenecks) are then unfrozen at a scheduled epoch, which noticeably improves the model's performance. Alternatively, it can remain completely frozen for the entire training process.
+- **Model Architecture**: A robust **U-Net** decoder paired with a pretrained **ResNet34** encoder and a **32-channel Full-Resolution (`1:1`) Skip Connection** (`2 × [Conv3×3 + BatchNorm2d + ReLU]`, `3 → 32 → 32`) placed in parallel to the stride-2 ResNet34 stem. Because ResNet34 downsamples immediately in its first `7×7` stride-2 layer, this skip branch restores native `H × W` spatial detail directly into the final upsampling stage (`Up5`: `32 + 32 → 32`), mirroring the top skip connection of the original U-Net paper. The full-resolution skip block lives outside `self.encoder` so its Kaiming-initialized weights train from epoch 0 alongside the decoder. The standalone scratch U-Net baseline is preserved separately in `model/custom_unet.py`.
+- **Gradual Unfreezing / Partial Fine-Tuning**: The training loop is designed so the ResNet34 encoder starts frozen to allow the custom decoder and full-resolution skip block to stabilize. Specific deeper layers (`layer3` and `layer4` bottleneck) are then unfrozen at a scheduled epoch, which noticeably improves the model's performance. Alternatively, it can remain completely frozen for the entire training process.
 - **Loss Function**: A custom `DiceCrossEntropyLoss` is utilized that combines **Dice Loss** (excellent for handling extreme class imbalance) with standard **Cross-Entropy Loss**. Both loss components share a single `log_softmax` computation and run explicitly in `float32` precision (`autocast(enabled=False)`) to prevent `bfloat16` underflow/overflow `NaN`s on rare or absent classes. Class weights are pre-computed using the **ENet** method to further penalize misclassifications of rare classes.
-- **Optimizer (AdamW with Differential Learning Rates)**: The **AdamW** optimizer is configured with separate learning rate groups — a lower rate for the pretrained encoder and a higher rate for the decoder — to prevent catastrophic forgetting of ImageNet features while allowing the decoder to learn rapidly.
+- **Optimizer (AdamW with Differential Learning Rates)**: The **AdamW** optimizer is configured with separate learning rate groups — a lower rate for the pretrained ResNet34 encoder and a higher rate for the decoder and full-resolution skip block — to prevent catastrophic forgetting of ImageNet features while allowing randomly initialized layers to learn rapidly.
 - **Learning Rate Scheduling**: An advanced `SequentialLR` scheduler is used. It starts with a `LinearLR` warmup to stabilize initial noisy gradients, followed by a `CosineAnnealingLR` schedule to navigate local minima and ensure optimal convergence.
 - **Gradient Clipping**: Global gradient clipping (`gradient_clip_val=1.0`) is applied to prevent exploding gradients, ensuring stable convergence during the complex multi-component loss optimization.
 - **Full-Resolution Validation**: Validation evaluates complete `1024×2048` Cityscapes images directly in `bf16-mixed` (`batch_size=4`), eliminating the overhead of overlap-tiling while keeping full scene context *(the previous overlap-tiling with 2D Gaussian blending implementation is preserved commented in code for reference)*.
@@ -108,7 +108,7 @@ To maximize semantic segmentation performance and training stability, several ad
 
 ### Hardware & Performance Optimizations
 To significantly reduce training time and memory overhead, several low-level PyTorch and hardware optimizations were integrated:
-- **PyTorch 2.0 Compilation (`torch.compile`)**: Both the model and loss are compiled using `torchinductor` with `dynamic=False` to generate static-shape graphs without graph breaks or symbolic shape overhead, along with `fx_graph_cache`, `memory_planning`, `epilogue_fusion`, and `conv_1x1_as_mm`. Upon unfreezing encoder layers during training, `torch.compiler.reset()` and recompilation ensure AOTAutograd includes the newly unfrozen layers in the compiled backward graph.
+- **PyTorch 2.0 Compilation (`torch.compile`)**: Both the model and loss are compiled using `torchinductor` with `dynamic=False` to generate static-shape graphs without graph breaks or symbolic shape overhead, along with `fx_graph_cache`, `memory_planning`, `epilogue_fusion`, and `conv_1x1_as_mm`. Upon unfreezing encoder layers during training — and at the end of every Optuna trial — `torch.compiler.reset()` (paired with `PYTORCH_ALLOC_CONF="expandable_segments:True"`, `torch.cuda.empty_cache()`, and `torch.cuda.ipc_collect()`) prevents Dynamo cache accumulation and CUDA allocator fragmentation across consecutive trials.
 - **Tensor Cores & Precision Optimizations**: Matrix multiplication precision is explicitly lowered to use TF32 and bfloat16 (`torch.set_float32_matmul_precision('medium')` and `cudnn.allow_tf32 = True`), vastly accelerating convolutions on the Ampere GPU.
 - **cuDNN Auto-Tuning**: `torch.backends.cudnn.benchmark = True` is enabled to automatically search and find the most efficient convolution algorithms for the specific input sizes during runtime.
 - **Channels-Last Memory Format**: The model and input tensors are converted to `torch.channels_last` (NHWC), avoiding redundant layout copies in the decoder and providing substantial speedups on NVIDIA Tensor Cores for convolutional operations compared to the default NCHW format.
@@ -157,14 +157,20 @@ This automated approach ensures the hyperparameters were rigorously optimized fo
 
 ### Optuna Studies
 
-To highlight the impact of the upgraded pipeline, the figures below compare the two **partially unfrozen** Optuna studies (35 valid trials each):
+To highlight the impact of each stage of the pipeline, the progression across the **partially unfrozen** Optuna studies (35 valid trials each) is summarized below:
 
 1. **Previous Partially Frozen Study (`512×512` crops + overlap-tiling validation)**: reached a peak validation mIoU of **0.6279** (Trial #15).
-2. **New Partially Frozen Study (`512×1024` crops + multi-scale & environmental augmentations + full-resolution validation)**: raised the validation mIoU by **+8.01 points** to **0.7080** (Trial #33), with 6 distinct trials surpassing the 0.70 mIoU mark.
+2. **Partially Frozen Study (`512×1024` crops + multi-scale & environmental augmentations + full-resolution validation)**: raised the validation mIoU by **+8.01 points** to **0.7080** (Trial #33), with 6 distinct trials surpassing the 0.70 mIoU mark.
+3. **Partially Frozen + Full-Resolution (`1:1`) Skip Connection Study (`512×1024`, 32-ch `1:1` skip)**: raised the peak validation mIoU by another **+1.25 points** to **0.7205** (Trial #33, epoch 76; **+9.26 points** over the `512×512` baseline), with **9 completed trials exceeding `0.71` mIoU** (`0.7204`, `0.7182`, `0.7165`, `0.7163`, `0.7141`, `0.7138`, `0.7132`, `0.7122`, `0.7115`) in ~19.4 hours total compute time.
 
+**1. Partially Frozen — Previous Baseline (`512×512`)**
 ![Optuna Partially Frozen Study - Previous Baseline (512x512)](images/Optuna_Partially_Frozen.png)
-<br/>
+
+**2. Partially Frozen — New Augmentation & `512×1024`**
 ![Optuna Partially Frozen Study - New Augmentation & 512x1024](images/Optuna_Partially_Frozen_newAugmen_512x1024.png)
+
+**3. Partially Frozen + Full-Resolution (`1:1`) Skip Connection — New Augmentation & `512×1024`**
+![Optuna Partially Frozen + Full-Res Skip Study - New Augmentation & 512x1024](images/Optuna_Partially_Frozen_newAugmen_512x1024_fullResSkip.png)
 
 
 </br>
@@ -173,32 +179,38 @@ To highlight the impact of the upgraded pipeline, the figures below compare the 
 
 ### Model Performance
 
-The best U-Net + ResNet34 configuration — combining `512×1024` training crops, the upgraded multi-scale & environmental data augmentation pipeline, and full-resolution (`1024×2048`) validation instead of overlap-tiling — was discovered via Optuna (Trial #33: `grad_accum=1`, `warmup_epochs=5`, `unfreeze_epoch=10`, `enc_learning_rate=5e-5`, `dec_learning_rate=4e-4`, `dropout_prob=0.2`, `weight_dice=0.6`), achieving a validation **mean IoU of 0.7080** (+8.01 points over the previous baseline) using the macro-averaged `MulticlassJaccardIndex` metric across all 19 Cityscapes classes.
+The best U-Net + ResNet34 + Full-Resolution Skip configuration — combining the **32-channel `1:1` skip connection**, partial encoder unfreezing (`layer3` & `layer4`), `512×1024` training crops, multi-scale & environmental augmentations, and full-resolution (`1024×2048`) validation — was discovered via Optuna (Trial #33, epoch 76: `grad_accum=1`, `warmup_epochs=5`, `unfreeze_epoch=10`, `enc_learning_rate=1e-4`, `dec_learning_rate=5e-4`, `dropout_prob=0.2`, `weight_dice=0.8`), achieving a validation **mean IoU of 0.7205** (**+1.25 points** over the `0.7080` no-skip model and **+9.26 points** over the `512×512` baseline) across all 19 Cityscapes classes.
 
-The table below compares the per-class Intersection over Union (IoU) on the validation dataset against the previous `512×512` baseline — showing consistent gains across **all 19 classes**:
+Crucially, restoring native `1:1` spatial features delivered the project's highest boundary precision and strongest safety-critical performance:
+- **Boundary mIoU (±5 px):** rose from `0.4663` → **`0.4868`** (**+2.05 points**; `road` boundary jumped `+6.59` pts from `0.4528` → `0.5187`).
+- **12 Driving-Critical Classes** (`road`, `sidewalk`, `pole`, `traffic light`, `traffic sign`, `person`, `rider`, `bicycle`, `motorcycle`, `car`, `truck`, `bus`): **`0.7310` mIoU** (`+1.32` pts over `0.7178` without skip) and **`0.5141` Boundary mIoU** (`+2.14` pts over `0.4927`).
 
-| Class | Previous IoU (`512×512`) | **New IoU (`512×1024`)** | **Gain** | Frequency |
-|---|---|---|---|---|
-| **Global mIoU** | **0.6279** | **0.7080** | **+0.0801** |  |
-| Road | 0.9485 | **0.9620** | +0.0135 | 37.65% |
-| Sidewalk | 0.6915 | **0.7625** | +0.0710 | 5.41% |
-| Building | 0.8710 | **0.8966** | +0.0256 | 21.92% |
-| Wall | 0.3513 | **0.4869** | **+0.1356** | 0.73% |
-| Fence | 0.3935 | **0.5165** | **+0.1230** | 0.82% |
-| Pole | 0.5158 | **0.5525** | +0.0367 | 1.48% |
-| Traffic Light | 0.5912 | **0.6331** | +0.0419 | 0.20% |
-| Traffic Sign | 0.6995 | **0.7313** | +0.0318 | 0.67% |
-| Vegetation | 0.8898 | **0.9025** | +0.0127 | 17.32% |
-| Terrain | 0.4914 | **0.5625** | +0.0711 | 0.83% |
-| Sky | 0.9006 | **0.9044** | +0.0038 | 3.35% |
-| Person | 0.7381 | **0.7722** | +0.0341 | 1.30% |
-| Rider | 0.5230 | **0.5890** | +0.0660 | 0.22% |
-| Car | 0.8992 | **0.9264** | +0.0272 | 6.51% |
-| Truck | 0.3254 | **0.5936** | **+0.2682** | 0.30% |
-| Bus | 0.5785 | **0.7807** | **+0.2022** | 0.39% |
-| Train | 0.3367 | **0.5691** | **+0.2324** | 0.11% |
-| Motorcycle | 0.4719 | **0.5859** | **+0.1140** | 0.08% |
-| Bicycle | 0.7127 | **0.7246** | +0.0119 | 0.71% |
+The table below compares the per-class Intersection over Union (IoU) on the full 500-image Cityscapes validation set across all three milestones:
+
+| Class | Baseline (`512×512`) | Partial Unfreeze (`512×1024`) | **+ Full-Res Skip (`512×1024`)** | **Gain vs Partial** | Frequency |
+|---|---|---|---|---|---|
+| **Global mIoU** | **0.6279** | **0.7080** | **0.7205** | **+0.0125** | |
+| Road | 0.9485 | 0.9620 | **0.9684** | +0.0064 | 37.65% |
+| Sidewalk | 0.6915 | 0.7625 | **0.7885** | **+0.0260** | 5.41% |
+| Building | 0.8710 | 0.8966 | **0.9028** | +0.0062 | 21.92% |
+| Wall | 0.3513 | 0.4869 | **0.4950** | +0.0081 | 0.73% |
+| Fence | 0.3935 | 0.5165 | **0.5484** | **+0.0319** | 0.82% |
+| Pole | 0.5158 | 0.5525 | **0.5842** | **+0.0317** | 1.48% |
+| Traffic Light | 0.5912 | 0.6331 | **0.6551** | **+0.0220** | 0.20% |
+| Traffic Sign | 0.6995 | 0.7313 | **0.7510** | **+0.0197** | 0.67% |
+| Vegetation | 0.8898 | 0.9025 | **0.9056** | +0.0031 | 17.32% |
+| Terrain | 0.4914 | 0.5625 | **0.5866** | **+0.0241** | 0.83% |
+| Sky | 0.9006 | 0.9044 | **0.9251** | **+0.0207** | 3.35% |
+| Person | 0.7381 | 0.7722 | **0.7809** | +0.0087 | 1.30% |
+| Rider | 0.5230 | 0.5890 | **0.6090** | **+0.0200** | 0.22% |
+| Car | 0.8992 | 0.9264 | **0.9278** | +0.0014 | 6.51% |
+| Truck | 0.3254 | **0.5936** | 0.5883 | -0.0053 | 0.30% |
+| Bus | 0.5785 | 0.7807 | **0.7897** | +0.0090 | 0.39% |
+| Train | 0.3367 | **0.5691** | 0.5532 | -0.0159 | 0.11% |
+| Motorcycle | 0.4719 | **0.5859** | 0.5857 | -0.0002 | 0.08% |
+| Bicycle | 0.7127 | 0.7246 | **0.7433** | **+0.0187** | 0.71% |
+
+> **Per-class highlights:** Adding the `1:1` full-resolution skip improves **16 out of 19 classes** over the no-skip model (with `motorcycle` essentially tied at `-0.0002`, and **19/19** over the `512×512` baseline), with standout gains on fine structures and small safety-critical objects: `fence` (+3.19 pts), `pole` (+3.17 pts), `sidewalk` (+2.60 pts), `terrain` (+2.41 pts), `traffic light` (+2.20 pts), `sky` (+2.07 pts), `rider` (+2.00 pts), `traffic sign` (+1.97 pts), and `bicycle` (+1.87 pts).
 
 </br>
 
@@ -216,19 +228,18 @@ For real-world deployment, a self-contained **wrapper module** is designed that 
 
 | Metric | Value |
 |---|---|
-| Average time per frame | 8.63 ms |
-| Median time per frame | 8.53 ms |
-| Throughput | **115.9 FPS** |
+| Average time per frame | 9.85 ms *(9.97 ms pure evaluation)* |
+| Median time per frame | 9.77 ms |
+| Throughput | **101.5 FPS** *(100.3 FPS pure evaluation)* |
 
-This TensorRT conversion yielded a massive acceleration suitable for real-time video feeds. Crucially, the validation mIoU remains virtually identical to the native PyTorch baseline (**0.7079** vs **0.7080**) without any meaningful performance loss. This was achieved by converting the model weights to FP16 (`model.half()`) prior to the ONNX export, which also significantly boosts inference speed by maximizing hardware-level half-precision acceleration on the GPU.
+This TensorRT conversion yielded a massive acceleration suitable for real-time video feeds, adding only ~1.2 ms per frame for the 32-channel full-resolution skip block while remaining well above **100 FPS** at full Cityscapes resolution. Crucially, the validation mIoU matches the native PyTorch baseline (**0.7205** vs **0.7205**) with zero performance loss. This was achieved by converting the model weights to FP16 (`model.half()`) prior to the ONNX export, which also significantly boosts inference speed by maximizing hardware-level half-precision acceleration on the GPU.
 
 
 ### Ongoing Work
 
-Future work is organized into two experimental branches aimed at pushing accuracy and boundary sharpness even further:
+With both **Full Encoder Unfreezing** (explored on `Test-Full-Unfreeze-Model`, reaching `0.7287` mIoU with strong large-vehicle/structural gains) and the **Full-Resolution (`1:1`) Skip Connection** (this branch, reaching `0.7205` mIoU, `0.4868` Boundary mIoU, and `0.7310` mIoU on driving-critical classes) validated independently, the natural next step is:
 
-1. **Full Encoder Unfreezing**: Unfreezing the entire pretrained ResNet34 encoder (`stem`, `layer1`, `layer2`, `layer3`, and `layer4`) with differential learning rates so early high-resolution edge filters can adapt directly to Cityscapes street scenes.
-2. **Full-Resolution (`1:1`) Skip Connection**: Adding a lightweight convolutional skip block at the original input resolution (before the stride-2 ResNet34 stem) and connecting it directly to the final decoder upsampling stage to recover sharper road, sidewalk, and small-object boundaries.
+1. **Combining Full Encoder Unfreezing + Full-Resolution (`1:1`) Skip Connection**: Merging both complementary improvements (using a 16-channel skip or `Up5` gradient checkpointing to stay comfortably within 12 GB VRAM) to unite the semantic gains on vehicles and structures with the sharp boundaries and small-object accuracy of the `1:1` skip.
 
 </br>
 
@@ -236,10 +247,10 @@ Future work is organized into two experimental branches aimed at pushing accurac
 
 This project demonstrates a complete, production-grade pipeline for semantic segmentation tailored for autonomous driving scenarios:
 
-1. **Architecture Design** — Systematic progression from a custom U-Net baseline (~0.20 mIoU) to a Transfer Learning approach with ResNet34, multi-scale `512×1024` training, and gradual unfreezing, achieving a **3.5× improvement in mIoU (0.7080)**.
-2. **Training Engineering** — Extensive use of `bf16-mixed` precision, `torch.compile`, channels-last memory, full-resolution validation, and cuDNN auto-tuning to maximize GPU utilization.
-3. **Hyperparameter Optimization** — Rigorous Bayesian search with Optuna (TPE + ASHA) across **35 trials**, covering multiple hyperparameter dimensions simultaneously.
-4. **Real-Time Deployment** — ONNX export with TensorRT acceleration delivering **115+ FPS** at full Cityscapes resolution, meeting the strict latency requirements of autonomous driving systems.
+1. **Architecture Design** — Systematic progression from a custom U-Net baseline (~0.20 mIoU) to a Transfer Learning approach with ResNet34, multi-scale `512×1024` training, gradual unfreezing, and a 32-channel full-resolution (`1:1`) skip connection, achieving a **3.6× improvement in mIoU (0.7205)** and **0.4868 Boundary mIoU**.
+2. **Training Engineering** — Extensive use of `bf16-mixed` precision, `torch.compile`, channels-last memory, full-resolution validation, `expandable_segments`, and cuDNN auto-tuning to maximize GPU utilization and stability.
+3. **Hyperparameter Optimization** — Rigorous Bayesian search with Optuna (TPE + ASHA) across **35-trial studies**, covering multiple hyperparameter dimensions simultaneously.
+4. **Real-Time Deployment** — ONNX export with TensorRT acceleration delivering **100+ FPS** at full Cityscapes resolution, meeting the strict latency requirements of autonomous driving systems.
 
 </br>
 
